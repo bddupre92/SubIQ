@@ -1,0 +1,88 @@
+name: OSHA Data Pipeline
+
+on:
+  schedule:
+    # Run every Sunday at 2am UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      states:
+        description: 'Comma-separated state codes (e.g., CA,TX,FL)'
+        required: false
+        default: 'CA,TX,FL,NY,IL,PA,OH,GA,NC,WA'
+      max_records:
+        description: 'Maximum records per state'
+        required: false
+        default: '1000'
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+        working-directory: .
+
+      - name: Run OSHA Pipeline
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          APP_ENV: production
+        working-directory: backend
+        run: |
+          python -c "
+          import asyncio
+          import os
+          from app.pipelines.osha import ingest_osha_data
+
+          async def main():
+              states = '${{ github.event.inputs.states || 'CA,TX,FL,NY,IL,PA,OH,GA,NC,WA' }}'.split(',')
+              max_records = int('${{ github.event.inputs.max_records || '1000' }}')
+              print(f'Running OSHA pipeline for states: {states}, max_records: {max_records}')
+              stats = await ingest_osha_data(states=states, max_records=max_records)
+              print(f'Pipeline complete: {stats}')
+
+          asyncio.run(main())
+          "
+
+      - name: Score new contractors
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          APP_ENV: production
+        working-directory: backend
+        run: |
+          python -c "
+          import asyncio
+          from app.scoring.engine import score_contractor
+          from app.database import get_supabase
+
+          async def main():
+              supabase = get_supabase()
+              # Get unscored contractors
+              result = supabase.table('contractors').select('id').is_('subiq_score', 'null').limit(200).execute()
+              contractors = result.data or []
+              print(f'Scoring {len(contractors)} unscored contractors...')
+              scored = 0
+              for c in contractors:
+                  try:
+                      await score_contractor(c['id'])
+                      scored += 1
+                  except Exception as e:
+                      print(f'Error scoring {c[\"id\"]}: {e}')
+              print(f'Scored {scored}/{len(contractors)} contractors')
+
+          asyncio.run(main())
+          "
